@@ -11,7 +11,7 @@ with st.sidebar:
     st.header("Configuration")
     api_key = st.text_input("Google Gemini API Key", type="password")
     # Using active Gemini 2.5 models prevents the 404 Not Found error
-    model_id = st.selectbox("Select Model", ["gemini-2.5-flash", "gemini-2.5-pro"])
+    model_id = st.selectbox("Select Model", ["gemini-3.8-flash"])
 
 # Helper function to run an individual agent
 def run_agent(client, model: str, role_instruction: str, prompt: str) -> str:
