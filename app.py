@@ -1,6 +1,8 @@
+import time
 import streamlit as st
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 
 # Page Configuration
 st.set_page_config(page_title="B2B Outreach Multi-Agent", layout="wide")
@@ -10,20 +12,29 @@ st.title("Multi-Agent B2B Outreach Generator")
 with st.sidebar:
     st.header("Configuration")
     api_key = st.text_input("Google Gemini API Key", type="password")
-    # Using active Gemini 2.5 models prevents the 404 Not Found error
-    model_id = st.selectbox("Select Model", ["gemini-3.8-flash"])
+    model_id = st.selectbox("Select Model", ["gemini-3.8-flash", "gemini-3.8-pro"])
 
-# Helper function to run an individual agent
-def run_agent(client, model: str, role_instruction: str, prompt: str) -> str:
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=role_instruction,
-            temperature=0.7,
-        ),
-    )
-    return response.text
+# Helper function with automatic retry for 503 high-demand spikes
+def run_agent(client, model: str, role_instruction: str, prompt: str, max_retries: int = 3) -> str:
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=role_instruction,
+                    temperature=0.7,
+                ),
+            )
+            return response.text
+        except APIError as e:
+            # Retry only on temporary server overload (503) or rate limits (429)
+            if e.code in (503, 429) and attempt < max_retries - 1:
+                wait_time = 2 ** (attempt + 1)  # Waits 2s, then 4s
+                st.toast(f"Model busy (503). Retrying in {wait_time}s...")
+                time.sleep(wait_time)
+            else:
+                raise e
 
 # Main UI Inputs
 col1, col2 = st.columns(2)
@@ -40,7 +51,6 @@ if st.button("Generate Outreach Campaign", type="primary"):
         st.warning("Please fill in the prospect company and your product details.")
     else:
         try:
-            # Initialize the current Google GenAI client
             client = genai.Client(api_key=api_key)
 
             with st.status("Running Multi-Agent Workflow...", expanded=True) as status:
