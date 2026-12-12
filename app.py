@@ -1,77 +1,71 @@
 
 import os
-import json
 import time
 import pandas as pd
 import streamlit as st
 
 from google import genai
-from google.genai import types
 from pydantic import BaseModel, Field
 
 
-# =====================================================
-# 1. PAGE CONFIGURATION
-# =====================================================
+# --------------------------------------------------
+# APP CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
-    page_title="AutoPitch AI - Multi-Agent B2B Outreach",
+    page_title="AutoPitch AI",
     page_icon="🚀",
     layout="wide"
 )
 
-st.title("🚀 AutoPitch AI")
-st.subheader("Autonomous Multi-Agent B2B Sales & Research System")
-
-st.markdown("""
-Find real companies, identify business opportunities,
-and generate personalized sales emails using three AI agents.
-""")
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 
-# =====================================================
-# 2. GEMINI API CONFIGURATION
-# =====================================================
+# --------------------------------------------------
+# API KEY AND CLIENT
+# --------------------------------------------------
 
 def get_api_key():
     try:
-        return (
-            st.secrets.get("GEMINI_API_KEY")
-            or os.environ.get("GEMINI_API_KEY")
+        return st.secrets.get("GEMINI_API_KEY") or os.getenv(
+            "GEMINI_API_KEY"
         )
     except Exception:
-        return os.environ.get("GEMINI_API_KEY")
+        return os.getenv("GEMINI_API_KEY")
 
 
 api_key = get_api_key()
 
 if not api_key:
     st.error(
-        "GEMINI_API_KEY is missing. "
-        "Add your key in Streamlit Cloud → Settings → Secrets."
+        "Gemini API key not found. "
+        "Add GEMINI_API_KEY to Streamlit Secrets."
     )
     st.stop()
 
 
-client = genai.Client(api_key=api_key)
+@st.cache_resource
+def get_client(key):
+    return genai.Client(
+        enterprise=True,
+        api_key=key
+    )
 
-# Use a model that supports Google Search Grounding.
-MODEL = "gemini-2.5-flash"
+
+client = get_client(api_key)
 
 
-# =====================================================
-# 3. PYDANTIC DATA SCHEMAS
-# =====================================================
+# --------------------------------------------------
+# DATA MODELS
+# --------------------------------------------------
 
 class CompanyLead(BaseModel):
     company_name: str = Field(
-        description="Real company name"
+        description="Company's real name"
     )
-
     website_or_link: str = Field(
         description="Official company website or verified source URL"
     )
-
     what_they_do: str = Field(
         description="Short description of the company's business"
     )
@@ -82,423 +76,351 @@ class LeadList(BaseModel):
 
 
 class OutreachPackage(BaseModel):
-    pain_point: str = Field(
-        description="One specific operational problem or AI opportunity"
-    )
-
-    email_subject: str = Field(
-        description="Personalized professional email subject"
-    )
-
-    cold_email: str = Field(
-        description="Polite personalized B2B email under 100 words"
-    )
+    pain_point: str
+    email_subject: str
+    cold_email: str
 
 
-# =====================================================
-# 4. AGENT 1: MARKET RESEARCHER
-# GOOGLE SEARCH GROUNDING
-# =====================================================
+# --------------------------------------------------
+# AGENT 1: RESEARCHER
+# --------------------------------------------------
 
 def researcher_agent(target_niche):
 
-    st.write(
-        "🕵️ Agent 1: Searching Google for real companies..."
-    )
+    prompt = f"""
+    You are a professional B2B market research agent.
 
-    search_prompt = f"""
-    You are a professional B2B market researcher.
+    Research real companies matching this target:
 
-    Find real, currently existing companies matching:
+    {target_niche}
 
-    Industry and Location: {target_niche}
-
-    Search the public web using Google Search.
+    Find up to 5 relevant companies.
 
     Requirements:
-    1. Find up to 3 distinct companies.
-    2. Prefer official company websites.
-    3. Verify that each company matches the requested industry
-       and location.
-    4. Collect the company name, website and business description.
-    5. Do not invent company names, websites or information.
-    6. If fewer than 3 suitable companies exist, return fewer.
-    7. Only use information supported by your search results.
-
-    Return a clear research summary with source URLs.
+    1. Search the live web.
+    2. Find real existing companies.
+    3. Prefer official company websites.
+    4. Do not invent company names or websites.
+    5. Provide a short factual description of each company.
+    6. If you cannot verify a company, do not include it.
+    7. Return clear research notes with company names and URLs.
     """
 
-    # Google Search Grounding
-    search_response = client.models.generate_content(
-        model=MODEL,
-        contents=search_prompt,
-        config=types.GenerateContentConfig(
-            tools=[
-                types.Tool(
-                    google_search=types.GoogleSearch()
-                )
-            ],
-            temperature=0.1
-        )
+    response = client.interactions.create(
+        model=MODEL_NAME,
+        input=prompt,
+        tools=[
+            {"type": "google_search"}
+        ]
     )
 
-    search_context = search_response.text or ""
+    research_text = response.output_text
 
-    if not search_context.strip():
+    if not research_text:
         raise ValueError(
-            "Google Search did not return any research results."
+            "Researcher agent returned an empty response."
         )
 
-    # Extract grounding sources
-    grounding_sources = []
+    # Extract grounded web citations
+    sources = []
 
-    try:
-        metadata = search_response.candidates[0].grounding_metadata
+    for step in response.steps or []:
+        if step.type == "model_output":
+            for content in step.content or []:
+                annotations = getattr(
+                    content,
+                    "annotations",
+                    None
+                ) or []
 
-        for chunk in (metadata.grounding_chunks or []):
-            web_source = getattr(chunk, "web", None)
+                for annotation in annotations:
+                    if annotation.type == "url_citation":
+                        source = {
+                            "title": annotation.title,
+                            "url": annotation.url
+                        }
 
-            if web_source:
-                grounding_sources.append({
-                    "title": web_source.title or "Web source",
-                    "url": web_source.uri
-                })
+                        if source not in sources:
+                            sources.append(source)
 
-        # Display Google's required Search Suggestions
-        search_entry = getattr(
-            metadata, "search_entry_point", None
-        )
-
-        if search_entry and search_entry.rendered_content:
-            st.markdown(
-                search_entry.rendered_content,
-                unsafe_allow_html=True
-            )
-
-    except (AttributeError, IndexError, TypeError):
-        pass
-
-    # Second Gemini request: Convert research into structured data.
-    # This request does not use a search tool.
-
+    # Convert research notes into structured company records
     extraction_prompt = f"""
-    Extract up to 3 real, distinct companies from this research.
-
-    Requested niche: {target_niche}
+    Convert the following research into structured company records.
 
     Research:
-    {search_context}
+    {research_text}
 
-    Verified search sources:
-    {json.dumps(grounding_sources, ensure_ascii=False)}
+    Verified source URLs:
+    {sources}
 
-    Rules:
-    - Only include companies explicitly supported by the research.
-    - Never invent company names or URLs.
-    - Prefer official websites when available in the research.
-    - If an official website cannot be verified, use a relevant
-      source URL from the research.
-    - Return fewer than 3 if fewer suitable companies are found.
+    Return up to 5 real companies.
+
+    Do not invent missing information.
+    Use an empty string if a website cannot be verified.
     """
 
-    structured_response = client.models.generate_content(
-        model=MODEL,
-        contents=extraction_prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=LeadList,
-            temperature=0.1
-        )
+    structured_response = client.interactions.create(
+        model=MODEL_NAME,
+        input=extraction_prompt,
+        response_format=LeadList.model_json_schema()
     )
 
-    leads = structured_response.parsed
+    leads = LeadList.model_validate_json(
+        structured_response.output_text
+    )
 
-    if leads is None:
-        raise ValueError(
-            "Gemini could not convert research into company records."
-        )
-
-    return leads.leads, grounding_sources
+    return leads.leads, sources
 
 
-# =====================================================
-# 5. AGENTS 2 & 3: ANALYST + COPYWRITER
-# =====================================================
+# --------------------------------------------------
+# AGENT 2: STRATEGIST + COPYWRITER
+# --------------------------------------------------
 
 def strategist_copywriter_agent(lead, my_service):
 
     prompt = f"""
-    You are two specialized B2B AI agents working together.
+    You are an expert B2B sales strategist and cold email copywriter.
 
-    AGENT 2 - BUSINESS ANALYST
+    COMPANY:
+    {lead.company_name}
 
-    Analyze the following company:
+    WEBSITE:
+    {lead.website_or_link}
 
-    Company: {lead.company_name}
-    Website: {lead.website_or_link}
-    Business: {lead.what_they_do}
+    BUSINESS DESCRIPTION:
+    {lead.what_they_do}
 
-    Identify ONE realistic operational problem or opportunity
-    where AI automation could help this business.
-
-    Do not present an unverified assumption as a confirmed fact.
-    Describe it as a potential opportunity if necessary.
-
-    AGENT 3 - SALES COPYWRITER
-
-    Write a professional, personalized cold email.
-
-    Our Service:
+    OUR SERVICE:
     {my_service}
 
-    Email requirements:
-    1. Address the company's business context.
-    2. Explain how our service could help.
-    3. Keep the email under 100 words.
-    4. Use polite and natural English.
-    5. Offer a quick 10-minute demonstration.
-    6. Avoid generic or exaggerated promises.
+    Your tasks:
 
-    Return the pain point, email subject and complete email.
+    1. Identify one realistic business problem this company
+       might face that our service could help solve.
+
+    2. Do not pretend that an unverified problem is a known fact.
+       Describe it as a potential opportunity.
+
+    3. Write a personalized professional cold email.
+
+    4. Keep the email under 100 words.
+
+    5. Avoid exaggerated promises and generic marketing language.
+
+    Return:
+    - pain_point
+    - email_subject
+    - cold_email
     """
 
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=OutreachPackage,
-            temperature=0.4
-        )
+    response = client.interactions.create(
+        model=MODEL_NAME,
+        input=prompt,
+        response_format=OutreachPackage.model_json_schema()
     )
 
-    if response.parsed is None:
-        raise ValueError(
-            f"Could not generate outreach for {lead.company_name}"
-        )
-
-    return response.parsed
-
-
-# =====================================================
-# 6. SIDEBAR: CAMPAIGN SETTINGS
-# =====================================================
-
-with st.sidebar:
-
-    st.header("🎯 Campaign Settings")
-
-    niche = st.text_input(
-        "Target Industry & Location",
-        value="IT firms in Islamabad"
-    )
-
-    service = st.text_area(
-        "Your Service / Product Offering",
-        value=(
-            "Custom AI Agents and Workflow Automation "
-            "to reduce manual operations and improve "
-            "business productivity."
-        ),
-        height=140
-    )
-
-    start_btn = st.button(
-        "🚀 Launch Multi-Agent Campaign",
-        type="primary",
-        use_container_width=True
+    return OutreachPackage.model_validate_json(
+        response.output_text
     )
 
 
-# =====================================================
-# 7. RUN THE COMPLETE MULTI-AGENT WORKFLOW
-# =====================================================
+# --------------------------------------------------
+# STREAMLIT USER INTERFACE
+# --------------------------------------------------
 
-if start_btn:
+st.title("🚀 AutoPitch AI")
+st.subheader(
+    "Autonomous Multi-Agent B2B Sales Outreach System"
+)
 
-    if not niche.strip() or not service.strip():
+st.write(
+    "Find potential business leads, analyze their opportunities, "
+    "and generate personalized cold emails."
+)
 
-        st.warning(
-            "Please enter both an industry/location "
-            "and your service offering."
-        )
+st.divider()
 
+# Sidebar
+st.sidebar.header("Campaign Settings")
+
+target_niche = st.sidebar.text_input(
+    "Target Industry and Location",
+    value="IT firms in Islamabad"
+)
+
+my_service = st.sidebar.text_area(
+    "Your Product or Service",
+    value=(
+        "Custom AI Agents and Workflow Automation "
+        "to reduce manual operations and improve "
+        "business productivity."
+    ),
+    height=130
+)
+
+start_campaign = st.button(
+    "🚀 Start Campaign",
+    type="primary",
+    use_container_width=True
+)
+
+
+# --------------------------------------------------
+# RUN CAMPAIGN
+# --------------------------------------------------
+
+if start_campaign:
+
+    if not target_niche.strip():
+        st.warning("Please enter your target industry.")
         st.stop()
 
-    campaign_rows = []
+    if not my_service.strip():
+        st.warning("Please describe your service.")
+        st.stop()
+
+    all_results = []
+    all_sources = []
 
     try:
-
         with st.status(
-            "🤖 Starting your AI research team...",
+            "AutoPitch AI agents are working...",
             expanded=True
         ) as status:
 
-            # Agent 1
-            st.write(
-                "🕵️ Agent 1: Researching companies using Google Search..."
-            )
+            st.write("🔎 Researcher Agent: Searching for companies...")
 
-            leads, sources = researcher_agent(niche)
+            leads, all_sources = researcher_agent(
+                target_niche
+            )
 
             if not leads:
-
                 status.update(
-                    label="No matching companies found.",
+                    label="No verified leads found.",
                     state="error"
                 )
-
                 st.warning(
                     "No suitable companies were found. "
-                    "Try a more specific or broader search."
+                    "Try a different industry or location."
                 )
-
                 st.stop()
 
-            st.success(
-                f"Found {len(leads)} company records."
+            st.write(
+                f"✅ Researcher found {len(leads)} potential leads."
             )
 
-            # Agents 2 and 3
-            for idx, lead in enumerate(leads, 1):
+            for index, lead in enumerate(leads, start=1):
 
                 st.write(
-                    f"🧠 Agents 2 & 3: Analyzing "
-                    f"{lead.company_name} ({idx}/{len(leads)})..."
+                    f"🧠 Strategist and Copywriter: "
+                    f"Preparing lead {index}/{len(leads)}..."
                 )
 
-                pitch = strategist_copywriter_agent(
+                outreach = strategist_copywriter_agent(
                     lead,
-                    service
+                    my_service
                 )
 
-                campaign_rows.append({
-
-                    "Company Name": lead.company_name,
-
+                all_results.append({
+                    "Company": lead.company_name,
                     "Website": lead.website_or_link,
-
-                    "Business Summary": lead.what_they_do,
-
-                    "Identified Pain Point": pitch.pain_point,
-
-                    "Email Subject": pitch.email_subject,
-
-                    "Cold Email": pitch.cold_email
-
+                    "Business Description": lead.what_they_do,
+                    "Potential Pain Point": outreach.pain_point,
+                    "Email Subject": outreach.email_subject,
+                    "Cold Email": outreach.cold_email
                 })
 
-                # Small delay between API requests
-                time.sleep(1)
+                # Small delay between requests
+                if index < len(leads):
+                    time.sleep(1)
 
             status.update(
-                label="✅ Campaign successfully generated!",
-                state="complete",
-                expanded=False
+                label="Campaign completed successfully!",
+                state="complete"
             )
 
-    except Exception as e:
-
-        st.error(
-            f"Campaign failed: {str(e)}"
-        )
-
-        st.info(
-            "Check your Gemini API quota, model availability, "
-            "API key and Streamlit application logs."
-        )
-
+    except Exception as error:
+        st.error(f"Campaign failed: {error}")
         st.stop()
 
 
-    # =================================================
-    # 8. DISPLAY RESULTS
-    # =================================================
+    # --------------------------------------------------
+    # DISPLAY RESULTS
+    # --------------------------------------------------
 
-    df = pd.DataFrame(campaign_rows)
+    if all_results:
 
-    st.header("📊 Campaign Results")
+        st.success(
+            f"Successfully generated {len(all_results)} outreach emails!"
+        )
 
-    st.metric(
-        "Companies Researched",
-        len(df)
-    )
+        st.divider()
 
-    st.divider()
+        st.header("📋 Generated B2B Leads")
 
-    for index, row in df.iterrows():
+        for index, result in enumerate(all_results, start=1):
 
-        with st.expander(
-            f"🏢 {row['Company Name']} — {row['Email Subject']}",
-            expanded=True
-        ):
+            with st.expander(
+                f"{index}. {result['Company']}",
+                expanded=True
+            ):
 
-            st.markdown(
-                f"**🌐 Website:** [{row['Website']}]"
-                f"({row['Website']})"
-            )
+                st.markdown(
+                    f"**Website:** {result['Website']}"
+                )
 
-            st.markdown(
-                f"**📋 Business Summary:** "
-                f"{row['Business Summary']}"
-            )
+                st.markdown(
+                    f"**Business:** "
+                    f"{result['Business Description']}"
+                )
 
-            st.info(
-                f"🎯 Potential Business Opportunity:\n\n"
-                f"{row['Identified Pain Point']}"
-            )
+                st.markdown(
+                    f"**Potential Pain Point:** "
+                    f"{result['Potential Pain Point']}"
+                )
 
-            st.markdown("### ✉️ Personalized Cold Email")
+                st.markdown(
+                    f"**Email Subject:** "
+                    f"{result['Email Subject']}"
+                )
 
-            st.text_input(
-                "Email Subject",
-                value=row["Email Subject"],
-                key=f"subject_{index}"
-            )
+                st.markdown("### Personalized Cold Email")
 
-            st.text_area(
-                "Email Body",
-                value=row["Cold Email"],
-                height=170,
-                key=f"email_{index}"
-            )
+                st.text_area(
+                    "Email",
+                    value=result["Cold Email"],
+                    height=180,
+                    key=f"email_{index}"
+                )
 
-    # =================================================
-    # 9. GOOGLE SEARCH SOURCES
-    # =================================================
+        # --------------------------------------------------
+        # SOURCES
+        # --------------------------------------------------
 
-    if sources:
+        if all_sources:
 
-        with st.expander("🔎 Google Search Sources"):
+            st.divider()
+            st.header("🔗 Research Sources")
 
-            for source in sources:
+            for source in all_sources:
+                st.markdown(
+                    f"- [{source['title']}]({source['url']})"
+                )
 
-                if source["url"]:
+        # --------------------------------------------------
+        # CSV DOWNLOAD
+        # --------------------------------------------------
 
-                    st.markdown(
-                        f"- [{source['title']}]({source['url']})"
-                    )
+        df = pd.DataFrame(all_results)
 
-    # =================================================
-    # 10. CSV DOWNLOAD
-    # =================================================
+        csv_data = df.to_csv(
+            index=False
+        ).encode("utf-8-sig")
 
-    st.divider()
-
-    st.subheader("📥 Export Your Campaign")
-
-    csv_data = df.to_csv(
-        index=False
-    ).encode("utf-8")
-
-    st.download_button(
-        label="Download Full Campaign (CSV)",
-        data=csv_data,
-        file_name="autopitch_ai_campaign.csv",
-        mime="text/csv",
-        type="primary"
-    )
-
-    st.success(
-        "Your AutoPitch AI campaign is ready!"
-    )
+        st.download_button(
+            label="📥 Download Campaign as CSV",
+            data=csv_data,
+            file_name="autopitch_ai_campaign.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
